@@ -1,0 +1,29 @@
+# Reference folders & raw source files (already packaged inside assets/)
+Gondal-Infra/
+sohamindustrialpark.in/
+hitaya logo.jpeg
+landcsape hitaya.jpeg
+hitaya gate.jpeg
+
+# OS
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+
+# Editors / IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Logs & enquiry submission backups
+logs/
+*.log
+
+# Dependencies & secrets
+/vendor/
+composer.lock
+.env
+.env.*
