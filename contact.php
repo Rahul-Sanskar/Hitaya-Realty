@@ -84,8 +84,8 @@ $smtp = [
     'secure'   => cfg('SMTP_SECURE',   'secure',   'ssl'),
 ];
 
-$fromEmail = cfg('SMTP_FROM_EMAIL', 'from_email', 'sales@hitayarealty.com');
-$fromName  = cfg('SMTP_FROM_NAME',  'from_name',  'Hitaya Realty Website Enquiries');
+$fromEmail = cfg('SMTP_FROM_EMAIL', 'from_email', 'no-reply@hitayarealty.com');
+$fromName  = cfg('SMTP_FROM_NAME',  'from_name',  'Hitaya Realty');
 
 /* -------------------------------------------------------------------------- *
  *  Logging & Response Helpers
@@ -239,24 +239,22 @@ function nativeMailSend(
     string $fromEmail, string $fromName,
     ?string $replyTo, ?string $replyName
 ): bool {
+    $safeFromName = preg_replace('/[\r\n<>"]/', '', $fromName);
+    $safeReplyTo  = $replyTo ? preg_replace('/[\r\n<>]/', '', $replyTo) : $fromEmail;
     $eol = "\r\n";
     $headers = [
+        'From: ' . $safeFromName . ' <' . $fromEmail . '>',
+        'Reply-To: ' . $safeReplyTo,
         'MIME-Version: 1.0',
         'Content-Type: text/plain; charset=UTF-8',
-        'Content-Transfer-Encoding: 8bit',
-        'From: =?UTF-8?B?' . base64_encode($fromName) . '?= <' . $fromEmail . '>',
-        'Reply-To: ' . ($replyTo ? '=?UTF-8?B?' . base64_encode($replyName ?? '') . '?= <' . $replyTo . '>' : '<' . $fromEmail . '>'),
         'X-Mailer: PHP/' . phpversion(),
     ];
-    $encodedSubject = '=?UTF-8?B?' . base64_encode($subject) . '?=';
     $headerStr = implode($eol, $headers);
 
-    $ok = @mail($to, $encodedSubject, $body, $headerStr, '-f ' . $fromEmail);
+    // Hostinger recommended PHP mail() call (without -f so Hostinger's MTA sets verified envelope)
+    $ok = @mail($to, $subject, $body, $headerStr);
     if (!$ok) {
-        $ok = @mail($to, $encodedSubject, $body, $headerStr);
-    }
-    if (!$ok) {
-        logEntry('MAIL_FAIL', 'PHP mail() returned false. Add mail-config.php with your Hostinger SMTP password.');
+        logEntry('MAIL_FAIL', 'PHP mail() returned false.');
     }
     return $ok;
 }
@@ -325,7 +323,7 @@ if (
 /* -------------------------------------------------------------------------- *
  *  Build Email & Deliver to sales@hitayarealty.com
  * -------------------------------------------------------------------------- */
-$subject = 'New Hitaya Realty Enquiry — Hero Industrial Park – 3';
+$subject = 'New Hitaya Realty Enquiry - Hero Industrial Park 3';
 $body = implode("\n", [
     'New enquiry received from the Hitaya Realty — Hero Industrial Park – 3 website.',
     '',
@@ -348,8 +346,9 @@ logEntry('SUBMITTED', 'name="' . $name . '" phone="' . $phone . '" email="' . $e
 $sent  = false;
 $tried = [];
 
+$smtpFrom = ($smtp['username'] !== '') ? $smtp['username'] : $fromEmail;
 $smtpResult = builtInSmtpSend(
-    $smtp, $recipient, $subject, $body, $fromEmail, $fromName,
+    $smtp, $recipient, $subject, $body, $smtpFrom, $fromName,
     $email !== '' ? $email : null,
     $email !== '' ? $name  : null
 );
@@ -361,7 +360,7 @@ if ($smtpResult === true) {
     $tried[] = 'Hostinger-SMTP(' . $smtp['port'] . ',failed)';
     if ($smtp['port'] === 465) {
         $alt = array_merge($smtp, ['port' => 587, 'secure' => 'tls']);
-        if (builtInSmtpSend($alt, $recipient, $subject, $body, $fromEmail, $fromName,
+        if (builtInSmtpSend($alt, $recipient, $subject, $body, $smtpFrom, $fromName,
             $email !== '' ? $email : null,
             $email !== '' ? $name  : null
         ) === true) {
