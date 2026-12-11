@@ -27,3 +27,4 @@ logs/
 composer.lock
 .env
 .env.*
+mail-config.php

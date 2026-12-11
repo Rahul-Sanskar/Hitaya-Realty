@@ -3,12 +3,19 @@
  * Hitaya Realty — Hero Industrial Park – 3 Enquiry Handler
  * Configured for Hostinger Email (sales@hitayarealty.com).
  *
- * HOSTINGER SETUP (takes 10 seconds, no Composer needed):
- *   1. Upload this website folder to Hostinger public_html/.
- *   2. Set your Hostinger mailbox password for sales@hitayarealty.com below
- *      (or set environment variable SMTP_PASSWORD in Hostinger hPanel).
- *   3. Every enquiry from index.html, contact.html, and the brochure modal
- *      will be delivered directly to sales@hitayarealty.com via smtp.hostinger.com.
+ * RECOMMENDED HOSTINGER SMTP SETUP (survives Git auto-deploys):
+ *   Create a file named `mail-config.php` inside `public_html/` on Hostinger:
+ *
+ *   <?php
+ *   return [
+ *       'host'     => 'smtp.hostinger.com',
+ *       'port'     => 465,
+ *       'secure'   => 'ssl',
+ *       'username' => 'sales@hitayarealty.com',
+ *       'password' => 'YOUR_HOSTINGER_MAILBOX_PASSWORD',
+ *   ];
+ *
+ *   (Or set SMTP_PASSWORD via .env / Hostinger environment variables.)
  */
 
 header('X-Content-Type-Options: nosniff');
@@ -19,21 +26,62 @@ if (session_status() === PHP_SESSION_NONE) {
 }
 
 /* -------------------------------------------------------------------------- *
+ *  Load optional local config (mail-config.php or .env) — gitignored!
+ * -------------------------------------------------------------------------- */
+$fileConfig = [];
+$cfgPath = __DIR__ . '/mail-config.php';
+if (is_file($cfgPath)) {
+    $loaded = @include $cfgPath;
+    if (is_array($loaded)) {
+        $fileConfig = $loaded;
+    }
+}
+
+$envPath = __DIR__ . '/.env';
+if (is_file($envPath)) {
+    $lines = @file($envPath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+    if (is_array($lines)) {
+        foreach ($lines as $line) {
+            $line = trim($line);
+            if ($line === '' || $line[0] === '#' || strpos($line, '=') === false) continue;
+            list($k, $v) = explode('=', $line, 2);
+            $k = trim($k);
+            $v = trim($v, " \t\n\r\0\x0B\"'");
+            if ($k !== '' && getenv($k) === false) {
+                @putenv("$k=$v");
+                $_ENV[$k] = $v;
+            }
+        }
+    }
+}
+
+function cfg(string $envKey, string $fileKey, string $default = ''): string {
+    global $fileConfig;
+    if (isset($fileConfig[$fileKey]) && (string)$fileConfig[$fileKey] !== '') {
+        return (string)$fileConfig[$fileKey];
+    }
+    $env = getenv($envKey);
+    if ($env !== false && $env !== '') {
+        return (string)$env;
+    }
+    return $default;
+}
+
+/* -------------------------------------------------------------------------- *
  *  HOSTINGER MAIL CONFIG
  * -------------------------------------------------------------------------- */
-$recipient = getenv('ENQUIRY_RECIPIENT') ?: 'sales@hitayarealty.com';
+$recipient = cfg('ENQUIRY_RECIPIENT', 'recipient', 'sales@hitayarealty.com');
 
 $smtp = [
-    'host'     => getenv('SMTP_HOST')     ?: 'smtp.hostinger.com', // Hostinger Email SMTP (use 'smtp.titan.email' if on Titan)
-    'port'     => (int)(getenv('SMTP_PORT') ?: 465),               // 465 for SSL, 587 for TLS
-    'username' => getenv('SMTP_USERNAME') ?: 'sales@hitayarealty.com',
-    'password' => getenv('SMTP_PASSWORD') ?: '',                   // <-- Paste your sales@hitayarealty.com mailbox password here
-    'secure'   => getenv('SMTP_SECURE')   ?: 'ssl',                // 'ssl' (port 465) or 'tls' (port 587)
+    'host'     => cfg('SMTP_HOST',     'host',     'smtp.hostinger.com'),
+    'port'     => (int)cfg('SMTP_PORT','port',     '465'),
+    'username' => cfg('SMTP_USERNAME', 'username', 'sales@hitayarealty.com'),
+    'password' => cfg('SMTP_PASSWORD', 'password', ''),
+    'secure'   => cfg('SMTP_SECURE',   'secure',   'ssl'),
 ];
 
-// Must match a real mailbox on your Hostinger domain for best deliverability
-$fromEmail = getenv('SMTP_FROM_EMAIL') ?: 'sales@hitayarealty.com';
-$fromName  = getenv('SMTP_FROM_NAME')  ?: 'Hitaya Realty Website Enquiries';
+$fromEmail = cfg('SMTP_FROM_EMAIL', 'from_email', 'sales@hitayarealty.com');
+$fromName  = cfg('SMTP_FROM_NAME',  'from_name',  'Hitaya Realty Website Enquiries');
 
 /* -------------------------------------------------------------------------- *
  *  Logging & Response Helpers
@@ -52,10 +100,10 @@ function logEntry(string $level, string $msg): void {
     @error_log('[HitayaEnquiry ' . $level . '] ' . $msg);
 }
 
-$returnTo  = ($_POST['return_to'] ?? 'index.html') === 'contact.html' ? 'contact.html' : 'index.html';
+$returnTo  = (isset($_POST['return_to']) && $_POST['return_to'] === 'contact.html') ? 'contact.html' : 'index.html';
 $wantsJson = stripos($_SERVER['HTTP_ACCEPT'] ?? '', 'application/json') !== false;
 
-function respond(bool $ok, string $message = ''): never {
+function respond(bool $ok, string $message = ''): void {
     global $returnTo, $wantsJson;
     if ($wantsJson) {
         header('Content-Type: application/json; charset=UTF-8');
@@ -86,7 +134,8 @@ function smtpCommand($fp, string $cmd, array $expectCodes): string {
     $resp = smtpReadResponse($fp);
     $code = (int)substr($resp, 0, 3);
     if (!in_array($code, $expectCodes, true)) {
-        throw new RuntimeException('SMTP error on "' . trim(explode(' ', $cmd)[0]) . '": ' . trim($resp));
+        $verb = trim(explode(' ', $cmd)[0]);
+        throw new RuntimeException('SMTP error on "' . $verb . '": ' . trim($resp));
     }
     return $resp;
 }
@@ -98,11 +147,16 @@ function builtInSmtpSend(
     ?string $replyTo, ?string $replyName
 ): ?bool {
     if ($smtp['host'] === '' || $smtp['username'] === '' || $smtp['password'] === '') {
-        return null; // Password not configured yet
+        return null;
     }
 
     $remote = ($smtp['secure'] === 'ssl' ? 'ssl://' : 'tcp://') . $smtp['host'] . ':' . $smtp['port'];
-    $ctx = stream_context_create(['ssl' => ['verify_peer' => true, 'verify_peer_name' => true]]);
+    $ctx = stream_context_create([
+        'ssl' => [
+            'verify_peer'      => true,
+            'verify_peer_name' => true,
+        ],
+    ]);
     $fp = @stream_socket_client($remote, $errno, $errstr, 12, STREAM_CLIENT_CONNECT, $ctx);
     if (!$fp) {
         logEntry('SMTP_CONNECT_FAIL', "$remote -> $errstr ($errno)");
@@ -116,7 +170,7 @@ function builtInSmtpSend(
             throw new RuntimeException('Unexpected SMTP banner: ' . trim($banner));
         }
 
-        $ehloHost = $_SERVER['SERVER_NAME'] ?? 'hitayarealty.com';
+        $ehloHost = preg_replace('/[^A-Za-z0-9.\-]/', '', $_SERVER['SERVER_NAME'] ?? 'hitayarealty.com') ?: 'hitayarealty.com';
         smtpCommand($fp, 'EHLO ' . $ehloHost, [250]);
 
         if ($smtp['secure'] === 'tls') {
@@ -139,9 +193,11 @@ function builtInSmtpSend(
         $replyHeader = $replyTo
             ? ('Reply-To: ' . ($replyName ? '=?UTF-8?B?' . base64_encode($replyName) . '?= ' : '') . '<' . $replyTo . '>')
             : ('Reply-To: <' . $fromEmail . '>');
+        $msgId = '<' . uniqid('hitaya-', true) . '@hitayarealty.com>';
 
         $headers = [
             'Date: ' . date('r'),
+            'Message-ID: ' . $msgId,
             'From: =?UTF-8?B?' . base64_encode($fromName) . '?= <' . $fromEmail . '>',
             'To: <' . $to . '>',
             $replyHeader,
@@ -151,7 +207,6 @@ function builtInSmtpSend(
             'Content-Transfer-Encoding: 8bit',
         ];
 
-        // Dot-stuff lines beginning with a period per RFC 5321
         $safeBody = preg_replace('/^\./m', '..', str_replace(["\r\n", "\r"], "\n", $body));
         $safeBody = str_replace("\n", "\r\n", $safeBody);
 
@@ -168,7 +223,7 @@ function builtInSmtpSend(
 }
 
 /* -------------------------------------------------------------------------- *
- *  Transport 2 — Native PHP mail() (Hostinger fallback using real mailbox)
+ *  Transport 2 — Native PHP mail() (Hostinger fallback)
  * -------------------------------------------------------------------------- */
 function nativeMailSend(
     string $to, string $subject, string $body,
@@ -185,9 +240,14 @@ function nativeMailSend(
         'X-Mailer: PHP/' . phpversion(),
     ];
     $encodedSubject = '=?UTF-8?B?' . base64_encode($subject) . '?=';
-    $ok = @mail($to, $encodedSubject, $body, implode($eol, $headers), '-f ' . $fromEmail);
+    $headerStr = implode($eol, $headers);
+
+    $ok = @mail($to, $encodedSubject, $body, $headerStr, '-f ' . $fromEmail);
     if (!$ok) {
-        logEntry('MAIL_FAIL', 'PHP mail() returned false. Set SMTP_PASSWORD in contact.php to send via smtp.hostinger.com.');
+        $ok = @mail($to, $encodedSubject, $body, $headerStr);
+    }
+    if (!$ok) {
+        logEntry('MAIL_FAIL', 'PHP mail() returned false. Add mail-config.php with your Hostinger SMTP password.');
     }
     return $ok;
 }
@@ -207,11 +267,18 @@ if (!empty($_POST['website'] ?? '')) {
 
 $now = time();
 $window = 600;
-$_SESSION['enquiry_attempts'] = array_values(array_filter(
-    $_SESSION['enquiry_attempts'] ?? [],
-    static fn($t) => ($now - $t) < $window
-));
-if (count($_SESSION['enquiry_attempts']) >= 5) {
+$prev = isset($_SESSION['enquiry_attempts']) && is_array($_SESSION['enquiry_attempts'])
+    ? $_SESSION['enquiry_attempts']
+    : [];
+$filtered = [];
+foreach ($prev as $t) {
+    if (($now - (int)$t) < $window) {
+        $filtered[] = (int)$t;
+    }
+}
+$_SESSION['enquiry_attempts'] = $filtered;
+
+if (count($_SESSION['enquiry_attempts']) >= 10) {
     logEntry('RATE_LIMIT', 'Rejected from ' . ($_SERVER['REMOTE_ADDR'] ?? 'unknown'));
     respond(false, 'Too many submissions. Please wait a few minutes or call +91 99999 35454.');
 }
@@ -219,7 +286,11 @@ $_SESSION['enquiry_attempts'][] = $now;
 
 function clean(string $v, int $maxLen = 10000): string {
     $v = trim($v);
-    if (mb_strlen($v) > $maxLen) { $v = mb_substr($v, 0, $maxLen); }
+    if (function_exists('mb_strlen') && mb_strlen($v) > $maxLen) {
+        $v = mb_substr($v, 0, $maxLen);
+    } elseif (strlen($v) > $maxLen) {
+        $v = substr($v, 0, $maxLen);
+    }
     return (string)preg_replace('/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/u', '', $v);
 }
 
@@ -279,7 +350,6 @@ if ($smtpResult === true) {
     logEntry('SENT_SMTP', 'to ' . $recipient . ' via ' . $smtp['host'] . ':' . $smtp['port']);
 } elseif ($smtpResult === false) {
     $tried[] = 'Hostinger-SMTP(' . $smtp['port'] . ',failed)';
-    // Auto-retry STARTTLS port 587 if SSL port 465 failed
     if ($smtp['port'] === 465) {
         $alt = array_merge($smtp, ['port' => 587, 'secure' => 'tls']);
         if (builtInSmtpSend($alt, $recipient, $subject, $body, $fromEmail, $fromName,
@@ -311,7 +381,6 @@ if (!$sent) {
     }
 }
 
-// Always keep an on-disk backup copy in logs/submissions/
 try {
     $safeName = preg_replace('/[^A-Za-z0-9]/', '', $name);
     $id = substr(bin2hex(random_bytes(4)), 0, 8);
@@ -323,4 +392,9 @@ try {
     logEntry('BACKUP_FAIL', $e->getMessage());
 }
 
-respond($sent, $sent ? 'Enquiry sent to sales@hitayarealty.com' : 'Mail transport not configured');
+respond(
+    $sent,
+    $sent
+        ? 'Enquiry sent to sales@hitayarealty.com'
+        : 'Mail delivery failed (' . implode(', ', $tried) . '). Configure mail-config.php on Hostinger.'
+);
