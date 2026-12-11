@@ -27,29 +27,33 @@ if (session_status() === PHP_SESSION_NONE) {
 
 /* -------------------------------------------------------------------------- *
  *  Load optional local config (mail-config.php or .env) — gitignored!
+ *  Checks both public_html/ and one directory above public_html/.
  * -------------------------------------------------------------------------- */
 $fileConfig = [];
-$cfgPath = __DIR__ . '/mail-config.php';
-if (is_file($cfgPath)) {
-    $loaded = @include $cfgPath;
-    if (is_array($loaded)) {
-        $fileConfig = $loaded;
+foreach ([__DIR__ . '/mail-config.php', dirname(__DIR__) . '/mail-config.php'] as $cfgPath) {
+    if (is_file($cfgPath)) {
+        $loaded = @include $cfgPath;
+        if (is_array($loaded)) {
+            $fileConfig = $loaded;
+            break;
+        }
     }
 }
 
-$envPath = __DIR__ . '/.env';
-if (is_file($envPath)) {
-    $lines = @file($envPath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
-    if (is_array($lines)) {
-        foreach ($lines as $line) {
-            $line = trim($line);
-            if ($line === '' || $line[0] === '#' || strpos($line, '=') === false) continue;
-            list($k, $v) = explode('=', $line, 2);
-            $k = trim($k);
-            $v = trim($v, " \t\n\r\0\x0B\"'");
-            if ($k !== '' && getenv($k) === false) {
-                @putenv("$k=$v");
-                $_ENV[$k] = $v;
+foreach ([__DIR__ . '/.env', dirname(__DIR__) . '/.env'] as $envPath) {
+    if (is_file($envPath)) {
+        $lines = @file($envPath, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+        if (is_array($lines)) {
+            foreach ($lines as $line) {
+                $line = trim($line);
+                if ($line === '' || $line[0] === '#' || strpos($line, '=') === false) continue;
+                list($k, $v) = explode('=', $line, 2);
+                $k = trim($k);
+                $v = trim($v, " \t\n\r\0\x0B\"'");
+                if ($k !== '' && getenv($k) === false) {
+                    @putenv("$k=$v");
+                    $_ENV[$k] = $v;
+                }
             }
         }
     }
@@ -103,12 +107,12 @@ function logEntry(string $level, string $msg): void {
 $returnTo  = (isset($_POST['return_to']) && $_POST['return_to'] === 'contact.html') ? 'contact.html' : 'index.html';
 $wantsJson = stripos($_SERVER['HTTP_ACCEPT'] ?? '', 'application/json') !== false;
 
-function respond(bool $ok, string $message = ''): void {
+function respond(bool $ok, string $message = '', array $extra = []): void {
     global $returnTo, $wantsJson;
     if ($wantsJson) {
         header('Content-Type: application/json; charset=UTF-8');
         http_response_code($ok ? 200 : 500);
-        echo json_encode(['ok' => $ok, 'message' => $message]);
+        echo json_encode(array_merge(['ok' => $ok, 'message' => $message], $extra));
         exit;
     }
     header('Location: ' . $returnTo . '?' . ($ok ? 'sent' : 'error') . '=1#enquire');
@@ -140,12 +144,15 @@ function smtpCommand($fp, string $cmd, array $expectCodes): string {
     return $resp;
 }
 
+$lastSmtpError = '';
+
 function builtInSmtpSend(
     array $smtp,
     string $to, string $subject, string $body,
     string $fromEmail, string $fromName,
     ?string $replyTo, ?string $replyName
 ): ?bool {
+    global $lastSmtpError;
     if ($smtp['host'] === '' || $smtp['username'] === '' || $smtp['password'] === '') {
         return null;
     }
@@ -159,7 +166,8 @@ function builtInSmtpSend(
     ]);
     $fp = @stream_socket_client($remote, $errno, $errstr, 12, STREAM_CLIENT_CONNECT, $ctx);
     if (!$fp) {
-        logEntry('SMTP_CONNECT_FAIL', "$remote -> $errstr ($errno)");
+        $lastSmtpError = "$remote -> $errstr ($errno)";
+        logEntry('SMTP_CONNECT_FAIL', $lastSmtpError);
         return false;
     }
 
@@ -216,7 +224,8 @@ function builtInSmtpSend(
         fclose($fp);
         return true;
     } catch (Throwable $e) {
-        logEntry('SMTP_FAIL', $e->getMessage());
+        $lastSmtpError = $e->getMessage();
+        logEntry('SMTP_FAIL', $lastSmtpError);
         @fclose($fp);
         return false;
     }
@@ -367,7 +376,9 @@ if ($smtpResult === true) {
     $tried[] = 'Hostinger-SMTP(no_password)';
 }
 
-if (!$sent) {
+$smtpConfigured = ($smtp['password'] !== '');
+
+if (!$sent && !$smtpConfigured) {
     if (nativeMailSend(
         $recipient, $subject, $body, $fromEmail, $fromName,
         $email !== '' ? $email : null,
@@ -386,7 +397,8 @@ try {
     $id = substr(bin2hex(random_bytes(4)), 0, 8);
     $backupFile = $submissionDir . '/' . date('Ymd-His') . '-' . $id . '-' . substr($safeName, 0, 24) . '.txt';
     $backup = $body . "\n\n---\nDelivery status: " . ($sent ? 'SENT' : 'NOT_SENT')
-        . "\nTransport(s) tried: " . implode(', ', $tried) . "\n";
+        . "\nTransport(s) tried: " . implode(', ', $tried)
+        . ($lastSmtpError !== '' ? "\nSMTP error: " . $lastSmtpError : '') . "\n";
     @file_put_contents($backupFile, $backup, LOCK_EX);
 } catch (Throwable $e) {
     logEntry('BACKUP_FAIL', $e->getMessage());
@@ -396,5 +408,8 @@ respond(
     $sent,
     $sent
         ? 'Enquiry sent to sales@hitayarealty.com'
-        : 'Mail delivery failed (' . implode(', ', $tried) . '). Configure mail-config.php on Hostinger.'
+        : ($lastSmtpError !== ''
+            ? 'SMTP failed: ' . $lastSmtpError
+            : 'Mail delivery failed (' . implode(', ', $tried) . '). Add mail-config.php on Hostinger.'),
+    ['transport' => implode(', ', $tried), 'smtp_configured' => $smtpConfigured]
 );
